@@ -58,13 +58,23 @@ class OffshoreGeocoderTest(unittest.TestCase):
         nearest.assert_not_called()
         self.assertEqual(result['address_label'],'大阪府テスト市')
         self.assertEqual(result['admin_code'],'12345')
+        self.assertEqual(result['coast_distance_km'], 0.0)
 
     def test_nearest_coast_returns_city(self):
         self.add_coast('大阪府',2600,city='大阪市')
         self.add_coast('兵庫県',1800,city='神戸市')
         self.assertEqual(self.geocoder.reverse(34.5,135), {
             'ok':True,'prefecture':'兵庫県','city':'神戸市','ward':'',
-            'address_label':'兵庫県神戸市沖','admin_code':'12345'})
+            'address_label':'兵庫県神戸市沖','admin_code':'12345',
+            'coast_distance_km':1.8})
+
+    def test_zero_limits_disable_offshore_lookup(self):
+        self.add_coast('兵庫県', 100, city='神戸市')
+        with patch('geocoder.OFFSHORE_DISTANCE_M', 0), \
+             patch('geocoder.OFFSHORE_SEARCH_M', 0):
+            result = self.geocoder.reverse(34.5, 135)
+        self.assertFalse(result['ok'])
+        self.assertAlmostEqual(result['coast_distance_km'], 0.1, places=2)
 
     def test_administrative_boundary_is_not_coastline(self):
         self.add_area('大阪府',100,500)
@@ -159,9 +169,11 @@ class OffshoreGeocoderTest(unittest.TestCase):
             self.assertTrue(self.geocoder.reverse(34.5,135)['ok'])
 
     def assert_unknown(self):
-        self.assertEqual(self.geocoder.reverse(34.5,135), {
+        result = self.geocoder.reverse(34.5,135)
+        expected = {
             'ok':False,'error':'area not found','prefecture':'','city':'',
-            'ward':'','address_label':'','admin_code':''})
+            'ward':'','address_label':'','admin_code':''}
+        self.assertEqual({key: result[key] for key in expected}, expected)
 
 
 if __name__ == '__main__':

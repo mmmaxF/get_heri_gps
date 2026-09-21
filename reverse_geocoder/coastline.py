@@ -44,7 +44,7 @@ class CoastlineIndex:
             self.tree = STRtree(linestrings(self.coordinates))
         logging.getLogger(__name__).info("Loaded %d coastal segments", count)
 
-    def nearest(self, lat, lon, distance_m, search_m):
+    def nearest(self, lat, lon, distance_m, search_m, return_distance=False):
         if self.tree is None:
             return None
         transformer = Transformer.from_crs(
@@ -79,7 +79,8 @@ class CoastlineIndex:
                 if closest <= radius or radius == search_m:
                     if closest > distance_m:
                         return None
-                    return self.labels[int(indices[best])]
+                    label = self.labels[int(indices[best])]
+                    return (label, closest) if return_distance else label
             if radius == search_m:
                 return None
             radius = min(radius * 2, search_m)

@@ -464,9 +464,15 @@ async def post_position(payload: dict):
         history.appendleft(response)
     enqueue_output(response)
     if response.get("ok"):
-        LOGGER.info("flow=geocoder success address=%s lat=%.8f lon=%.8f", response.get("address_label", ""), lat, lon)
+        LOGGER.info(
+            "flow=geocoder success address=%s coast_distance_km=%s lat=%.8f lon=%.8f",
+            response.get("address_label", ""), response.get("coast_distance_km"), lat, lon,
+        )
     else:
-        LOGGER.warning("flow=geocoder not_found lat=%.8f lon=%.8f error=%s", lat, lon, response.get("error", ""))
+        LOGGER.warning(
+            "flow=geocoder not_found coast_distance_km=%s lat=%.8f lon=%.8f error=%s",
+            response.get("coast_distance_km"), lat, lon, response.get("error", ""),
+        )
     return response
 
 

@@ -10,19 +10,23 @@ from pathlib import Path
 from coastline import CoastlineIndex
 
 
-def _positive_env_float(name, default):
+def _nonnegative_env_float(name, default):
     try:
         value = float(os.environ.get(name, default))
     except ValueError as exc:
-        raise ValueError(f"{name} must be a positive finite number (metres)") from exc
-    if not math.isfinite(value) or value <= 0:
-        raise ValueError(f"{name} must be a positive finite number (metres)")
+        raise ValueError(f"{name} must be a non-negative finite number (metres)") from exc
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a non-negative finite number (metres)")
     return value
 
 
-OFFSHORE_DISTANCE_M = _positive_env_float("OFFSHORE_DISTANCE_M", "3000")
-OFFSHORE_SEARCH_M = _positive_env_float("OFFSHORE_SEARCH_M", "4000")
-if OFFSHORE_SEARCH_M <= OFFSHORE_DISTANCE_M:
+OFFSHORE_DISTANCE_M = _nonnegative_env_float("OFFSHORE_DISTANCE_M", "3000")
+OFFSHORE_SEARCH_M = _nonnegative_env_float("OFFSHORE_SEARCH_M", "4000")
+if (OFFSHORE_DISTANCE_M == 0) != (OFFSHORE_SEARCH_M == 0):
+    raise ValueError(
+        "OFFSHORE_DISTANCE_M and OFFSHORE_SEARCH_M must both be 0 to disable offshore lookup"
+    )
+if OFFSHORE_DISTANCE_M > 0 and OFFSHORE_SEARCH_M <= OFFSHORE_DISTANCE_M:
     raise ValueError("OFFSHORE_SEARCH_M must be greater than OFFSHORE_DISTANCE_M")
 
 
@@ -84,10 +88,13 @@ class AdminGeocoder:
                     "ward": row["ward"] or "",
                     "address_label": address,
                     "admin_code": row["admin_code"] or "",
+                    "coast_distance_km": 0.0,
                 }
-        offshore = self._find_nearest_coastal_city(lat, lon)
-        if offshore is not None:
-            return offshore
+        if not (OFFSHORE_DISTANCE_M == 0 and OFFSHORE_SEARCH_M == 0):
+            offshore = self._find_nearest_coastal_city(lat, lon)
+            if offshore is not None:
+                return offshore
+        coast_distance_km = self._coast_distance_km(lat, lon)
         return {
             "ok": False,
             "error": "area not found",
@@ -96,13 +103,16 @@ class AdminGeocoder:
             "ward": "",
             "address_label": "",
             "admin_code": "",
+            "coast_distance_km": coast_distance_km,
         }
 
     def _find_nearest_coastal_city(self, lat, lon):
-        nearest = self.coastline.nearest(lat, lon, OFFSHORE_DISTANCE_M, OFFSHORE_SEARCH_M)
+        nearest = self.coastline.nearest(
+            lat, lon, OFFSHORE_DISTANCE_M, OFFSHORE_SEARCH_M, return_distance=True
+        )
         if nearest is None:
             return None
-        prefecture, city, ward, admin_code = nearest
+        (prefecture, city, ward, admin_code), distance_m = nearest
         return {
             "ok": True,
             "prefecture": prefecture,
@@ -110,4 +120,14 @@ class AdminGeocoder:
             "ward": ward or "",
             "address_label": f"{prefecture}{city}沖",
             "admin_code": admin_code or "",
+            "coast_distance_km": round(distance_m / 1000, 3),
         }
+
+    def _coast_distance_km(self, lat, lon):
+        nearest = self.coastline.nearest(
+            lat, lon, math.inf, math.inf, return_distance=True
+        )
+        if nearest is None:
+            return None
+        _, distance_m = nearest
+        return round(distance_m / 1000, 3)
