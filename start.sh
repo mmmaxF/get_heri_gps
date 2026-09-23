@@ -62,14 +62,13 @@ if [[ -d capture_agent/run && ! -w capture_agent/run ]]; then
 fi
 mkdir -p capture_agent/run
 
-CAPTURE_AGENT_LOG="${CAPTURE_AGENT_LOG:-${PWD}/capture_agent/run/control-api.log}"
 
 if [[ ! -f capture_agent/.env ]]; then
   cp capture_agent/.env.example capture_agent/.env
   echo "capture_agent/.env がなかったため .env.example から作成しました。"
 fi
 
-python3 ./capture_agent/restart_control.py --log "${CAPTURE_AGENT_LOG}"
+python3 ./capture_agent/service_control.py start
 
 echo "get_heri_gps Dockerコンテナを再作成・起動します..."
 docker compose up -d --build --remove-orphans

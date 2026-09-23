@@ -22,6 +22,7 @@ SDIキャプチャ機器
 
 ```bash
 cd /path/to/get_heri_gps/capture_agent
+python3 service_control.py install  # 初回のみ
 ./start.sh
 ```
 
@@ -78,3 +79,46 @@ CAPTURE_COMMAND=任意のキャプチャコマンド
 
 `gps-receiver`は、このヘッダーのチャンネル数とGPSチャンネルに従って
 受信PCMから対象チャンネルを抽出します。
+
+## systemdによる起動管理
+
+初回はホストのログインユーザーでサービスを登録します（sudo不要）。
+
+```bash
+python3 capture_agent/service_control.py install
+./capture_agent/start.sh
+```
+
+通常の `./start.sh` も同じユーザーサービスを開始します。既に動いている
+制御APIは再起動しません。コード変更の反映時は次を実行してください。
+
+```bash
+python3 capture_agent/service_control.py restart
+journalctl --user -u get-heri-gps-capture-agent.service -n 100
+```
+
+テンプレートは `systemd/get-heri-gps-capture-agent.service.in`。
+installは現在のチェックアウトの絶対パスを展開し、ユーザーのsystemd設定に
+登録します。変更前のサービス設定は `.service.bak` に保存します。
+別チェックアウトのサービスを同時運用する用途は対象外です。
+
+画面で指定した送信状態は `run/requested-state.json` に保存します。
+サービスの再起動・異常終了からの復旧後はこの状態に戻ります。
+初回は送信停止。画面で停止すると次回も停止、サービスの停止では保存状態を
+変更しません。ユーザーサービスがログアウト後も動くか・OS起動時から動くかは
+ホストのユーザーサービス/linger設定に依存します。
+
+`run/control.lock` は制御APIの二重起動、`run/capture.lock` は
+headlessを含む送信の二重起動を防ぎます。動作中にこれらのファイルを削除しないでください。
+従来の `run/control-api.pid` は使用しません。状態・ログはsystemdで確認します。
+`restart_control.py --log ...` は互換用で、ログ引数はjournalに置き換わります。
+
+停止は `python3 capture_agent/service_control.py stop`。
+`docker compose down` だけではホストのサービスは停止しません。
+
+旧構成からの移行では、旧サービスを停止し、このチェックアウトの旧制御API・
+送信エージェント・キャプチャ子プロセスを整理してから新サービスを起動してください。
+旧APIの「停止中」表示だけで移行前の送信状態を判断しないでください。
+
+検証: `python3 -m unittest discover -s capture_agent -p 'test_lifecycle.py' -v`
+（テスト用ディレクトリと疑似入力を使い、実機には接続しません。）

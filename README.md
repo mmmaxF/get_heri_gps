@@ -6,6 +6,7 @@ SDI/HDMIキャプチャの音声チャンネルからGPS/MOD信号を復調し�
 
 ```bash
 cd /path/to/get_heri_gps
+python3 capture_agent/service_control.py install  # 初回のみ
 ./start.sh
 ```
 

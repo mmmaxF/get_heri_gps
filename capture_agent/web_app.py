@@ -8,6 +8,7 @@ import json
 import os
 import re
 import signal
+import socket
 import socketserver
 import subprocess
 import sys
@@ -17,6 +18,9 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlparse
+
+
+from lifecycle import RUN_DIR, acquire_lock, stop_group
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -179,6 +183,10 @@ def list_capture_devices() -> list[dict]:
 class AgentManager:
     def __init__(self) -> None:
         self.lock = threading.Lock()
+        self.operation_lock = threading.RLock()
+        self.shutting_down = False
+        self.state_path = RUN_DIR / "requested-state.json"
+        self.requested_running = False
         self.process: subprocess.Popen | None = None
         self.logs = deque(maxlen=300)
         self.exit_code: int | None = None
@@ -195,51 +203,84 @@ class AgentManager:
         with self.lock:
             if self.process is process:
                 self.exit_code = exit_code
-                self.process = None
+
+    def restore(self):
+        if self.state_path.exists():
+            state = json.loads(self.state_path.read_text())
+            if type(state.get("requested_running")) is not bool:
+                raise ValueError("送信状態ファイルが不正です")
+            self.requested_running = state["requested_running"]
+        if self.requested_running:
+            self.start()
+
+    def set_requested_running(self, enabled):
+        with self.operation_lock:
+            if self.shutting_down:
+                raise ValueError("終了処理中です")
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.state_path.with_suffix(".tmp")
+            temporary.write_text(json.dumps({"requested_running": enabled}) + "\n")
+            temporary.replace(self.state_path)
+            self.requested_running = enabled
+            if enabled:
+                self.start()
+            else:
+                self.stop()
+
+    def configure(self, payload):
+        with self.operation_lock:
+            if self.shutting_down:
+                raise ValueError("終了処理中です")
+            if self.snapshot()["running"] or self.requested_running:
+                raise ValueError("設定を変更するには先に送信を停止してください")
+            values = normalize_config(payload)
+            if values["CAPTURE_AGENT_CONTROL_SOCKET"] != read_env()["CAPTURE_AGENT_CONTROL_SOCKET"]:
+                raise ValueError("制御ソケットは画面から変更できません")
+            write_env(values)
 
     def start(self) -> None:
-        with self.lock:
-            if self.process and self.process.poll() is None:
-                return
-            self.exit_code = None
-            command = [
-                sys.executable,
-                str(BASE_DIR / "capture_agent.py"),
-                "--env-file",
-                str(ENV_FILE),
-            ]
-            self.process = subprocess.Popen(
-                command,
-                cwd=BASE_DIR,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
-            process = self.process
-        threading.Thread(
-            target=self._read_output,
-            args=(process,),
-            daemon=True,
-        ).start()
+        with self.operation_lock:
+            if self.shutting_down:
+                raise ValueError("終了処理中です")
+            with self.lock:
+                if self.process and self.process.poll() is None:
+                    return
+                previous = self.process
+            # Clean any surviving descendants before replacing an exited worker.
+            stop_group(previous)
+            with self.lock:
+                self.exit_code = None
+                self.process = subprocess.Popen(
+                    [sys.executable, str(BASE_DIR / "capture_agent.py"),
+                     "--env-file", str(ENV_FILE)],
+                    cwd=BASE_DIR, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, bufsize=1,
+                    start_new_session=True,
+                )
+                process = self.process
+            threading.Thread(target=self._read_output, args=(process,), daemon=True).start()
 
     def stop(self) -> None:
-        with self.lock:
-            process = self.process
-        if not process or process.poll() is not None:
-            return
-        process.send_signal(signal.SIGTERM)
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+        with self.operation_lock:
+            with self.lock:
+                process = self.process
+            stop_group(process)
+            with self.lock:
+                if self.process is process:
+                    self.process = None
+
+    def shutdown(self):
+        with self.operation_lock:
+            self.shutting_down = True
+            self.stop()
 
     def snapshot(self) -> dict:
         with self.lock:
             running = self.process is not None and self.process.poll() is None
             return {
                 "running": running,
+                "requested_running": self.requested_running,
+                "control_pid": os.getpid(),
                 "pid": self.process.pid if running else None,
                 "exit_code": self.exit_code,
                 "config": read_env(),
@@ -300,20 +341,17 @@ class RequestHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         try:
             if path == "/api/config":
-                if MANAGER.snapshot()["running"]:
-                    raise ValueError("設定を変更するには先に送信を停止してください")
-                values = normalize_config(self.read_json())
-                write_env(values)
+                MANAGER.configure(self.read_json())
                 self.send_json({"ok": True, "status": MANAGER.snapshot()})
             elif path == "/api/start":
-                MANAGER.start()
+                MANAGER.set_requested_running(True)
                 self.send_json({"ok": True, "status": MANAGER.snapshot()})
             elif path == "/api/stop":
-                MANAGER.stop()
+                MANAGER.set_requested_running(False)
                 self.send_json({"ok": True, "status": MANAGER.snapshot()})
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
-        except (ValueError, json.JSONDecodeError) as exc:
+        except (ValueError, RuntimeError, OSError) as exc:
             self.send_json(
                 {"ok": False, "error": str(exc)},
                 status=HTTPStatus.BAD_REQUEST,
@@ -326,26 +364,59 @@ def main() -> int:
     parser.add_argument("--env-file", default=str(ENV_FILE))
     args = parser.parse_args()
     ENV_FILE = Path(args.env_file).resolve()
-    if not ENV_FILE.exists():
-        write_env(dict(DEFAULTS), ENV_FILE)
-    config = read_env(ENV_FILE)
-    socket_path = Path(config["CAPTURE_AGENT_CONTROL_SOCKET"])
-    if not socket_path.is_absolute():
-        socket_path = BASE_DIR / socket_path
-    socket_path.parent.mkdir(parents=True, exist_ok=True)
-    if socket_path.exists():
-        socket_path.unlink()
-    server = ThreadingUnixHTTPServer(str(socket_path), RequestHandler)
-    os.chmod(socket_path, 0o666)
-    print(f"capture-agent control API: unix://{socket_path}")
+    # Lock before changing configuration or touching a live socket.
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        lock_file = acquire_lock(RUN_DIR / "control.lock")
+    except RuntimeError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    server = None
+    owned_socket = None
+    socket_path = None
+    stopping = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+    signal.signal(signal.SIGINT, lambda *_: stopping.set())
+    try:
+        if not ENV_FILE.exists():
+            write_env(dict(DEFAULTS), ENV_FILE)
+        socket_path = Path(read_env()["CAPTURE_AGENT_CONTROL_SOCKET"])
+        if not socket_path.is_absolute():
+            socket_path = BASE_DIR / socket_path
+        socket_path.parent.mkdir(parents=True, exist_ok=True)
+        if socket_path.exists():
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(1)
+                try:
+                    client.connect(str(socket_path))
+                except FileNotFoundError:
+                    pass
+                except ConnectionRefusedError:
+                    socket_path.unlink()
+                else:
+                    raise RuntimeError("既存の制御APIが応答しています")
+        server = ThreadingUnixHTTPServer(str(socket_path), RequestHandler)
+        stat = socket_path.stat()
+        owned_socket = (stat.st_dev, stat.st_ino)
+        os.chmod(socket_path, 0o666)
+        server.timeout = .5
+        MANAGER.restore()
+        print(f"capture-agent control API: unix://{socket_path}", flush=True)
+        while not stopping.is_set():
+            server.handle_request()
     finally:
-        MANAGER.stop()
-        server.server_close()
-        socket_path.unlink(missing_ok=True)
+        try:
+            MANAGER.shutdown()
+        finally:
+            if server:
+                server.server_close()
+            if owned_socket:
+                try:
+                    stat = socket_path.stat()
+                    if (stat.st_dev, stat.st_ino) == owned_socket:
+                        socket_path.unlink()
+                except FileNotFoundError:
+                    pass
+            lock_file.close()
     return 0
 
 

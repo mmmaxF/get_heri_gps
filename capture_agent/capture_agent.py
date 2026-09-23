@@ -7,6 +7,7 @@ import argparse
 import json
 import logging
 import os
+import select
 import shlex
 import signal
 import socket
@@ -15,6 +16,9 @@ import sys
 import threading
 import time
 from pathlib import Path
+
+
+from lifecycle import RUN_DIR, acquire_lock
 
 
 STOP_EVENT = threading.Event()
@@ -104,7 +108,7 @@ def terminate_process(process: subprocess.Popen | None) -> None:
 def connect(host: str, port: int, timeout: float) -> socket.socket:
     conn = socket.create_connection((host, port), timeout=timeout)
     conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    conn.settimeout(None)
+    conn.settimeout(timeout)
     return conn
 
 
@@ -147,7 +151,10 @@ def stream_once(config: dict) -> None:
         total_bytes = 0
         last_report = time.monotonic()
         while not STOP_EVENT.is_set():
-            chunk = process.stdout.read(config["chunk_bytes"])
+            readable, _, _ = select.select([process.stdout], [], [], .5)
+            if not readable:
+                continue
+            chunk = os.read(process.stdout.fileno(), config["chunk_bytes"])
             if not chunk:
                 return_code = process.poll()
                 raise RuntimeError(
@@ -251,19 +258,28 @@ def main() -> int:
     if args.check:
         return check_connection(config)
 
-    signal.signal(signal.SIGINT, stop_handler)
-    signal.signal(signal.SIGTERM, stop_handler)
-    while not STOP_EVENT.is_set():
-        try:
-            stream_once(config)
-        except (ConnectionError, OSError, RuntimeError) as exc:
-            if not STOP_EVENT.is_set():
-                LOGGER.error("送信を継続できません: %s", exc)
-        if STOP_EVENT.wait(config["reconnect_seconds"]):
-            break
-        LOGGER.info("再接続します")
-    LOGGER.info("capture-agentを停止しました")
-    return 0
+    try:
+        capture_lock = acquire_lock(RUN_DIR / "capture.lock")
+    except RuntimeError as exc:
+        LOGGER.error("%s", exc)
+        return 1
+
+    try:
+        signal.signal(signal.SIGINT, stop_handler)
+        signal.signal(signal.SIGTERM, stop_handler)
+        while not STOP_EVENT.is_set():
+            try:
+                stream_once(config)
+            except (ConnectionError, OSError, RuntimeError) as exc:
+                if not STOP_EVENT.is_set():
+                    LOGGER.error("送信を継続できません: %s", exc)
+            if STOP_EVENT.wait(config["reconnect_seconds"]):
+                break
+            LOGGER.info("再接続します")
+        LOGGER.info("capture-agentを停止しました")
+        return 0
+    finally:
+        capture_lock.close()
 
 
 if __name__ == "__main__":
