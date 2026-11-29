@@ -17,6 +17,8 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from PIL import Image, ImageDraw, ImageFont
+from atem_display import DisplayConfirmation
+from super_audit import record_super_event
 
 
 JST = timezone(timedelta(hours=9))
@@ -373,6 +375,7 @@ class PersistentAtemClient:
         self.resolution = None
         self.upload_done = False
         self.upload_output = None
+        self.display_confirmation = None
 
     def reset(self):
         self.connection = None
@@ -381,6 +384,7 @@ class PersistentAtemClient:
         self.resolution = None
         self.upload_done = False
         self.upload_output = None
+        self.display_confirmation = None
 
     def ensure_connected(self, deadline):
         if self.connection is not None and self.connected and self.resolution:
@@ -411,30 +415,12 @@ class PersistentAtemClient:
         return True
 
     def uploaded(self, store, slot):
-        from pyatem.command import (
-            DkeyOnairCommand,
-            DkeySetFillCommand,
-            DkeySetKeyCommand,
-            MediaplayerSelectCommand,
-        )
-
-        slot_index = max(0, ATEM_MEDIA_POOL_SLOT - 1)
-        player_index = max(0, ATEM_MEDIA_PLAYER - 1)
-        dsk_index = max(0, ATEM_DSK - 1)
-        clear_display = bool((self.upload_output or {}).get("clear_display"))
-        commands = [
-            MediaplayerSelectCommand(player_index, still=slot_index),
-            DkeySetFillCommand(dsk_index, ATEM_FILL_SOURCE),
-            DkeySetKeyCommand(dsk_index, ATEM_KEY_SOURCE),
-            DkeyOnairCommand(dsk_index, bool(ATEM_ON_AIR and not clear_display)),
-        ]
-        self.connection.send_commands(commands)
-        if self.upload_output is not None:
-            self.upload_output["sent"] = True
-        self.upload_done = True
+        if store != 0 or slot != max(0, ATEM_MEDIA_POOL_SLOT - 1):
+            return
+        self.upload_output["upload_completed"] = True
+        self.display_confirmation.send()
 
     def upload(self, image_path, text, clear_display=False):
-        from pyatem.command import TimeRequestCommand
         import pyatem.media
 
         with self.lock:
@@ -470,7 +456,14 @@ class PersistentAtemClient:
             frame.alpha_composite(graphic, (0, 0))
             frame_atem = pyatem.media.rgb_to_atem(frame.tobytes(), *self.resolution)
 
-            self.connection.send_commands([TimeRequestCommand()])
+            if self.display_confirmation is not None:
+                self.display_confirmation.close()
+            self.display_confirmation = DisplayConfirmation(
+                self.connection, max(0, ATEM_DSK - 1),
+                max(0, ATEM_MEDIA_PLAYER - 1), slot_index,
+                ATEM_FILL_SOURCE, ATEM_KEY_SOURCE,
+                bool(ATEM_ON_AIR and not clear_display),
+            )
             self.connection.upload(
                 0,
                 slot_index,
@@ -481,10 +474,14 @@ class PersistentAtemClient:
 
             while time.monotonic() < deadline and not self.upload_done:
                 self.connection.loop()
+                if self.display_confirmation.confirmed():
+                    self.upload_done = True
 
+            output.update(self.display_confirmation.result())
+            output["sent"] = bool(self.upload_done)
             if not self.upload_done:
+                output["error"] = "ATEM upload or display state confirmation timed out"
                 self.reset()
-                raise TimeoutError("ATEM upload timed out")
 
             output["duration_seconds"] = round(time.monotonic() - started, 3)
             return output
@@ -561,11 +558,13 @@ class AtemUploadWorker:
                 self.active = job
                 self.active_started_monotonic = time.monotonic()
             try:
-                job_kind = job.get("kind", "position")
+                job_kind = job.get("kind", "free_text" if job.get("manual_free_text") else "position")
                 upload = upload_to_atem(
                     Path(job["image_path"]),
                     job.get("text", ""),
                     clear_display=bool(job.get("clear_display")),
+                    job_id=job.get("job_id"), kind=job_kind,
+                    source_time=job.get("time", ""),
                 )
                 response = {
                     "ok": not bool(upload.get("error")),
@@ -770,7 +769,22 @@ class SuperHealthActiveProbeScheduler:
 SUPER_HEALTH_ACTIVE_PROBE = SuperHealthActiveProbeScheduler()
 
 
-def upload_to_atem(image_path, text, clear_display=False):
+def upload_to_atem(image_path, text, clear_display=False, *,
+                   job_id=None, kind="position", source_time=""):
+    result = perform_atem_upload(image_path, text, clear_display)
+    result.setdefault("dsk_requested_on_air", bool(ATEM_ON_AIR and not clear_display))
+    try:
+        record_super_event(
+            OUTPUT_DIR, LOGGER, result, text=text, clear_display=clear_display,
+            host=ATEM_HOST, dsk=ATEM_DSK, job_id=job_id, kind=kind,
+            source_time=source_time,
+        )
+    except Exception:
+        LOGGER.exception("flow=atem audit_write_error job_id=%s", job_id)
+    return result
+
+
+def perform_atem_upload(image_path, text, clear_display=False):
     if not ATEM_ENABLED:
         return AtemUploadResult(
             enabled=False,
@@ -1050,7 +1064,11 @@ def post_position(payload: dict):
         return response
 
     graphic = {**graphic, "path": str(LATEST_IMAGE)}
-    upload = upload_to_atem(upload_image, text, clear_display=clear_display)
+    upload = upload_to_atem(
+        upload_image, text, clear_display=clear_display,
+        job_id=job_id, source_time=payload.get("time", ""),
+        kind="position",
+    )
     try:
         upload_image.unlink()
     except OSError:
@@ -1147,7 +1165,11 @@ def free_text(payload: dict):
         return response
 
     graphic = {**graphic, "path": str(LATEST_IMAGE)}
-    upload = upload_to_atem(upload_image, text, clear_display=clear_display)
+    upload = upload_to_atem(
+        upload_image, text, clear_display=clear_display,
+        job_id=job_id, source_time=payload.get("time", ""),
+        kind="free_text",
+    )
     try:
         upload_image.unlink()
     except OSError:

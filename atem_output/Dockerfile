@@ -14,7 +14,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 RUN apt-get purge -y --auto-remove build-essential python3-dev
 
-COPY app.py atem_sender.py .
+COPY app.py atem_sender.py atem_display.py super_audit.py .
 
 EXPOSE ${ATEM_OUTPUT_PORT}
 

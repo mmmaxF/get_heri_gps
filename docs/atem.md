@@ -172,6 +172,25 @@ ATEM_ASYNC_UPLOAD=1
 
 `ATEM_PERSISTENT_CONNECTION=0` の場合、ATEM送信は毎回タイムアウト付きのサブプロセスで実行します。少し遅くなりますが、ATEM通信が固着しても送信プロセスだけが終了し、workerが戻りやすくなります。
 
+## スーパー送信の記録
+
+送信・表示消去の試行結果を、ログの `flow=atem super_result` と
+`atem_output/output/super_events.YYYY-MM-DD.csv` に記録します（日付は日本時間）。
+GPS/地名CSVとは別の送信結果CSVです。非同期のATEM送信が完了した時点で追記します。
+
+記録にはスーパーの全文、元データの時刻 `source_time`、記録時刻 `recorded_at`、
+送信前後の `dsk_on_air_before` / `dsk_on_air`、要求したON/OFF、
+`upload_completed`、`display_state_confirmed`、送信結果、エラーが含まれます。
+元データの時刻は受信側が付けた時刻で、収録素材の撮影時刻ではありません。
+CSVの `True` はON、`False` はOFF、空欄は取得できなかった状態です。
+`display_state_confirmed=False` は期待する表示状態を確認できなかったことを示します。
+
+画像のアップロード後、Media Player / Fill / Key / DSK命令と応答要求を送り、
+応答を受けて期待する状態になった場合にのみ送信成功とします。
+DSKがすでに要求する状態でも、応答前に送信プロセスを終了しません。
+記録は各送信時の状態であり、その後の手動操作を常時監視するものではありません。
+実映像に文字が見えることまで保証するものではありません。
+
 ## 反映
 
 ```bash
@@ -190,4 +209,3 @@ docker compose up -d --build atem-output
 curl -s http://127.0.0.1:8030/api/health | python3 -m json.tool
 curl -s http://127.0.0.1:8030/api/latest | python3 -m json.tool
 ```
-

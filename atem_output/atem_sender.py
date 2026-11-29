@@ -7,15 +7,9 @@ import os
 import time
 
 from PIL import Image
-from pyatem.command import (
-    DkeyOnairCommand,
-    DkeySetFillCommand,
-    DkeySetKeyCommand,
-    MediaplayerSelectCommand,
-    TimeRequestCommand,
-)
 import pyatem.media
 from pyatem.protocol import AtemProtocol
+from atem_display import DisplayConfirmation
 
 
 def env_int(name, default):
@@ -66,6 +60,12 @@ def main():
         "key_source": key_source,
     }
 
+    display = DisplayConfirmation(
+        connection, dsk_index, player_index, slot_index,
+        fill_source, key_source, bool(on_air and not args.clear_display),
+    )
+    uploaded_image = False
+
     def connected():
         mode = connection.mixerstate["video-mode"]
         resolution = mode.get_resolution()
@@ -76,7 +76,6 @@ def main():
         graphic.thumbnail(resolution, Image.Resampling.LANCZOS)
         frame.alpha_composite(graphic, (0, 0))
         frame_atem = pyatem.media.rgb_to_atem(frame.tobytes(), *resolution)
-        connection.send_commands([TimeRequestCommand()])
         connection.upload(
             0,
             slot_index,
@@ -86,16 +85,11 @@ def main():
         )
 
     def uploaded(store, slot):
-        nonlocal done
-        commands = [
-            MediaplayerSelectCommand(player_index, still=slot_index),
-            DkeySetFillCommand(dsk_index, fill_source),
-            DkeySetKeyCommand(dsk_index, key_source),
-            DkeyOnairCommand(dsk_index, bool(on_air and not args.clear_display)),
-        ]
-        connection.send_commands(commands)
-        output["sent"] = True
-        done = True
+        nonlocal uploaded_image
+        if store != 0 or slot != slot_index:
+            return
+        uploaded_image = True
+        display.send()
 
     connection.on("connected", connected)
     connection.on("upload-done", uploaded)
@@ -103,8 +97,13 @@ def main():
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline and not done:
         connection.loop()
+        if uploaded_image and display.confirmed():
+            output["sent"] = True
+            done = True
+    output.update(display.result())
+    output["upload_completed"] = uploaded_image
     if not done:
-        raise TimeoutError("ATEM upload timed out")
+        output["error"] = "ATEM upload or display state confirmation timed out"
     print(json.dumps(output, ensure_ascii=False))
 
 
