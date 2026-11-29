@@ -1,0 +1,17 @@
+# 設定ファイル（IPアドレスなど、サーバーごとに違う値が入る）
+.env
+
+# Pythonが自動で作るファイル
+__pycache__/
+*.pyc
+.venv/
+
+# 実行すると作られるファイル（ログ・CSV・PNGなど）
+logs/
+output/
+
+# 行政区域・海岸線データ（大きい。ダウンロードし直せる）
+reverse_geocoder/data/
+
+# capture_agentが動作中に作るファイル
+capture_agent/run/
